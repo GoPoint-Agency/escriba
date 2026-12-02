@@ -104,20 +104,19 @@ final class Sala {
     }
     var conectada: Bool { _conectada }
 
-    /// La sala actual (nil: no está en ninguna).
-    private(set) static var actual: Sala?
+    private static var current: Sala?
     private static let lock = NSLock()
-    /// Se llama (en cualquier hilo) cuando cambia la conexión o la cantidad de conectados.
-    static var alCambiar: (() -> Void)?
+    /// La sala actual (nil: no está en ninguna). Se puede leer desde cualquier hilo.
+    static var actual: Sala? { lock.lock(); defer { lock.unlock() }; return current }
 
     /// Deja a la app en esa sala (y sale de la anterior). Código vacío = salir.
     @discardableResult
     static func entrar(_ codigo: String, url: String? = nil) -> Sala? {
         lock.lock(); defer { lock.unlock() }
-        if let a = actual, a.codigo == codigo { return a }
-        actual?.close()
-        actual = codigo.isEmpty ? nil : Sala(codigo: codigo, url: url)
-        return actual
+        if let a = current, a.codigo == codigo { return a }
+        current?.close()
+        current = codigo.isEmpty ? nil : Sala(codigo: codigo, url: url)
+        return current
     }
 
     init(codigo: String, url: String? = nil) {
@@ -127,8 +126,6 @@ final class Sala {
         self.url = URL(string: base + "/s/" + codigo)!
         q.async { self.connect() }
     }
-
-    private static func cambio() { Sala.alCambiar?() }
 
     // MARK: Lo que esta app emite
 
@@ -238,7 +235,6 @@ final class Sala {
         _conectada = false
         compas.conectados = 0
         compas.vaciar()
-        Sala.cambio()
         guard running else { return }
         if was || wait == 1 { log("Sala: sin conexión (\(why.prefix(120))), reintento en \(Int(wait)) s") }
         let w = wait
@@ -253,8 +249,7 @@ final class Sala {
             let n = (j["n"] as? NSNumber)?.intValue ?? 0
             if n != compas.conectados { log("Sala \(SalaCodigo.bonito(codigo)): \(n) conectados") }
             compas.conectados = n
-            Sala.cambio()
-        case "voz":
+            case "voz":
             compas.voz((j["de"] as? NSNumber)?.intValue ?? 0, (j["on"] as? Bool) ?? false)
         case "txt":
             if let w = j["w"] as? [Any] { compas.texto(w.compactMap { $0 as? String }) }
@@ -274,8 +269,7 @@ final class Sala {
             self._conectada = false
             self.compas.conectados = 0
             self.compas.vaciar()
-            Sala.cambio()
-        }
+            }
     }
 }
 
