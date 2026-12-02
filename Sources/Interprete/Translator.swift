@@ -54,7 +54,8 @@ final class TranslateSocket {
     var onDropped: ((String) -> Void)?
 
     private var task: URLSessionWebSocketTask?
-    private let q = DispatchQueue(label: "escriba.traductor.socket")
+    /// Cola de la conexión: aquí llegan la voz y el texto traducidos (y se llama a `onAudio`).
+    let q = DispatchQueue(label: "escriba.traductor.socket")
     private var created = false
     private var ready: CheckedContinuation<Void, Error>?
     private var closing = false
@@ -270,6 +271,8 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
     private lazy var feeder = Feeder(socket: socket)
     private let playout = Playout(speedUp: Config.catchUp)
     private let meter = LatencyMeter()
+    /// La voz que entrega el modelo a veces llega baja: se nivela antes de reproducirla.
+    private let outAgc = Agc(target: 0.5, maxGain: 6, release: 1)
     private var stream: SCStream?
     private let engine = AVAudioEngine()
     private var voiceNode: AVAudioSourceNode?
@@ -295,7 +298,8 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start(language: String) async throws {
         let p = playout
-        socket.onAudio = { p.push($0) }
+        let agc = outAgc
+        socket.onAudio = { p.push(agc.apply($0)) }
         socket.onText = { [weak self] t in DispatchQueue.main.async { self?.chars += t.count; self?.testText += t; self?.onText?(t) } }
         socket.onDropped = { [weak self] m in self?.autoStop(m) }
         try await socket.connect(language: language)
@@ -449,7 +453,8 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
         engine.stop()
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
-        log("Traducción en vivo detenida a los \(reloj(Date().timeIntervalSince(startDate))): \(Int(speech)) s de voz original, \(Int(Double(st.loudOut) / kTR)) s de voz traducida, \(chars) letras")
+        let gain = socket.q.sync { outAgc.gain }
+        log("Traducción en vivo detenida a los \(reloj(Date().timeIntervalSince(startDate))): \(Int(speech)) s de voz original, \(Int(Double(st.loudOut) / kTR)) s de voz traducida, \(chars) letras, ganancia de salida x\(String(format: "%.1f", gain))")
         log("Traducción en vivo, retraso: \(delay ?? "sin frases que medir"). \(Playout.describe(st))")
         if ProcessInfo.processInfo.environment["ESCRIBA_PRUEBA"] != nil { log("Texto de prueba: \(testText)") }
     }
