@@ -221,7 +221,13 @@ final class TranslateSocket {
                 for i in 0..<out.count { out[i] = Float(Int16(littleEndian: p[i])) / 32768 }
             }
             if let g = guardian {
-                guard let kept = g.audio(out) else { return }
+                guard let kept = g.audio(out) else {
+                    // Voz que no se reproduce: se cambia por silencio del mismo largo, para que la cola de reproducción
+                    // no lo tome como un corte de la red (agrandaría el colchón y atrasaría lo que sigue).
+                    let n = g.lastDropped
+                    if n > 0 { onAudio?([Float](repeating: 0, count: n)) }
+                    return
+                }
                 out = kept
             }
             onAudio?(out)

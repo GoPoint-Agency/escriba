@@ -71,6 +71,10 @@ final class EchoGuard {
     private(set) var state = State.pass
     private var pending: [[Float]] = []
     private var holdSince: TimeInterval?
+    /// Muestras descartadas en la última llamada a `audio` (0 si se guardaron para decidir después o si pasaron).
+    /// Quien reproduce las cambia por silencio: así la cola de reproducción no se queda sin audio en plena voz.
+    private var dropped = 0
+    var lastDropped: Int { lock.lock(); defer { lock.unlock() }; return dropped }
     /// Segundos de voz repetida que no se reprodujeron.
     private(set) var skipped = 0.0
     /// Segundos de traducción de un compañero de la sala que no se tradujeron de vuelta.
@@ -178,8 +182,10 @@ final class EchoGuard {
         lock.lock(); defer { lock.unlock() }
         let now = clock()
         let held = pending.reduce(0) { $0 + $1.count }
+        dropped = 0
         if fromTeam() {
             skippedTeam += Double(held + samples.count) / kTR
+            dropped = held + samples.count
             pending = []
             return nil
         }
@@ -193,6 +199,7 @@ final class EchoGuard {
         }
         if state == .echo {
             skipped += Double(held + samples.count) / kTR
+            dropped = held + samples.count
             pending = []
             return nil
         }
