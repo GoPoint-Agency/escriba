@@ -15,6 +15,8 @@ Transcribe con Whisper dentro del Mac (gratis, sin internet tras una descarga ú
 - **Escuchar en español**: lo que te dicen en inglés lo escuchas traducido, mientras el original baja de volumen.
 - **Que te escuchen en inglés**: hablas en español y a la llamada llega tu voz traducida, por un micrófono virtual (BlackHole) que la app instala desde su menú.
 - **Modo intérprete**: los dos sentidos a la vez.
+- **No repetir lo que ya viene en español**: si alguien en la llamada ya habla en tu idioma, no se traduce ni se repite; se le oye tal cual.
+- **Sala de equipo**: si varios en la misma reunión usan Intérprete (en Mac o en Windows), comparten un código y la traducción de uno no se la traducen de vuelta los demás. Solo viajan avisos de texto, nunca audio.
 
 Usa `gpt-realtime-translate` de OpenAI con tu propia clave. Si Escriba ya tiene una clave puesta, Intérprete la usa.
 
@@ -51,7 +53,7 @@ Sin un archivo `.firma.local` las apps se firman sin identidad: funcionan, pero 
 
 Los ajustes viven en `~/Library/Application Support/Escriba/config.json` y `~/Library/Application Support/Interprete/config.json`, con su registro al lado (`escriba.log`, `interprete.log`). La clave de OpenAI se guarda ahí, nunca en el código.
 
-Pruebas sin abrir las apps: `Escriba --check`, `--transcribe <audio>`, `--probar-teclas`, `--dictar-traducido <audio> [idioma]`; `Interprete --traducir <audio> [salida.wav] [idioma]`, `--simular <audio> <salida.wav> <idioma>`.
+Pruebas sin abrir las apps: `Escriba --check`, `--transcribe <audio>`, `--probar-teclas`, `--dictar-traducido <audio> [idioma]`; `Interprete --traducir <audio> [salida.wav] [idioma]`, `--simular <audio> <salida.wav> <idioma>`, `--probar-filtros`, `--sala-probar <código> <segundos> <escuchar|emitir>`.
 
 ## Privacidad
 

@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         AudioDevices.restoreMicIfNeeded()
         installEditMenu()
+        let sala = Config.roomCode
+        if !sala.isEmpty { Sala.entrar(sala) }   // vuelve a la sala de equipo en que estaba
         // Escriba deja fuera de sus grabaciones la voz traducida de Intérprete. Para eso el sistema tiene que ver
         // a Intérprete como una app con ventanas: una ventana invisible de 1 punto lo asegura.
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: false)
@@ -138,6 +140,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             vol.submenu = sub
             m.addItem(vol)
         }
+        if Config.apiKey != nil {
+            let lang = AppDelegate.languageNames[Config.translateTo] ?? "tu idioma"
+            let nr = NSMenuItem(title: "No repetir lo que ya viene en \(lang)", action: #selector(toggleNoRepeat), keyEquivalent: "")
+            nr.target = self
+            nr.state = Config.noRepeatMyLanguage ? .on : .off
+            nr.toolTip = "Si alguien en la llamada ya habla en \(lang), no se traduce ni se repite: se le oye tal cual, a volumen normal."
+            m.addItem(nr)
+            m.addItem(roomMenu())
+        }
         if let v = voice {
             m.addItem(withTitle: "Detener traducción de mi voz", action: #selector(toggleVoice), keyEquivalent: "").target = self
             let secs = Date().timeIntervalSince(v.startDate)
@@ -223,12 +234,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     /// Volumen del original: cuando la traducción calla y mientras habla.
     static let originalPresets: [(name: String, idle: Double, ducked: Double)] = [
         ("Apagada", 0, 0), ("Muy baja", 0.05, 0.02), ("Baja (recomendada)", 0.10, 0.04), ("Media", 0.20, 0.08),
+        ("Alta", 0.40, 0.16), ("Muy alta (reuniones con gente que habla español)", 0.70, 0.28),
     ]
 
     /// Tu voz original en el micrófono que escuchan los demás.
     static let ownVoicePresets: [(name: String, volume: Double)] = [
         ("Apagada", 0), ("Muy baja", 0.05), ("Baja (recomendada)", 0.10), ("Media", 0.20),
+        ("Alta", 0.40), ("Muy alta (reuniones con gente que habla español)", 0.70),
     ]
+
+    /// Nombre del idioma en el menú.
+    static let languageNames = ["es": "español", "en": "inglés", "pt": "portugués", "de": "alemán", "fr": "francés",
+                                "it": "italiano", "zh": "chino", "ko": "coreano", "ja": "japonés"]
 
     static let voiceChoices: [(name: String, key: String)] = [
         ("Automática (la más rápida)", "auto"), ("Hombre (voz fija)", "hombre"), ("Mujer (voz fija)", "mujer"),
@@ -250,6 +267,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let p = AppDelegate.originalPresets[sender.tag]
         try? Config.update(["volumen_original": p.idle, "volumen_original_con_voz": p.ducked])
         translator?.setOriginalLevels(idle: p.idle, ducked: p.ducked)
+    }
+
+    @objc private func toggleNoRepeat() {
+        try? Config.update(["no_repetir_mi_idioma": !Config.noRepeatMyLanguage])
+        if translator != nil { notify("Intérprete", "El cambio se aplica la próxima vez que actives la traducción de lo que escuchas.") }
+    }
+
+    // MARK: Sala de equipo
+
+    private func roomMenu() -> NSMenuItem {
+        let sala = Sala.actual
+        var title = "Sala de equipo"
+        if let s = sala {
+            let n = s.compas.conectados
+            title += s.conectada ? ": \(SalaCodigo.bonito(s.codigo)) (\(n) conectado\(n == 1 ? "" : "s"))"
+                                 : ": \(SalaCodigo.bonito(s.codigo)) (conectando…)"
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        func add(_ t: String, _ a: Selector) { sub.addItem(withTitle: t, action: a, keyEquivalent: "").target = self }
+        if sala == nil {
+            add("Crear una sala y copiar el código…", #selector(roomCreate))
+            add("Unirme con un código…", #selector(roomJoin))
+        } else {
+            add("Ver el código de mi sala…", #selector(roomShow))
+            add("Salir de la sala", #selector(roomLeave))
+        }
+        let info = NSMenuItem(title: "Para reuniones donde varios usan Intérprete", action: nil, keyEquivalent: "")
+        info.isEnabled = false
+        sub.addItem(info)
+        item.submenu = sub
+        item.toolTip = "Las apps de Intérprete de una misma reunión se avisan qué traducción emite cada una, para no traducirla de vuelta. Solo viajan esos avisos, nunca el audio."
+        return item
+    }
+
+    private func enterRoom(_ codigo: String) {
+        try? Config.update(["sala_codigo": codigo.isEmpty ? nil : codigo])
+        Sala.entrar(codigo)
+        if translator != nil { notify("Sala de equipo", "Para que la sala se aplique a lo que escuchas, detén y vuelve a activar la traducción.") }
+    }
+
+    /// Ventana simple con un campo de texto. Devuelve lo escrito, o nil si se cancela.
+    @discardableResult
+    private func askText(_ title: String, _ text: String, value: String = "", editable: Bool = true,
+                         buttons: [String]) -> (button: Int, text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        f.stringValue = value
+        f.isEditable = editable
+        f.isSelectable = true
+        f.font = .monospacedSystemFont(ofSize: 15, weight: .medium)
+        f.placeholderString = "ABCD-2345"
+        a.accessoryView = f
+        for b in buttons { a.addButton(withTitle: b) }
+        NSApp.activate(ignoringOtherApps: true)
+        a.window.initialFirstResponder = f
+        let r = a.runModal()
+        return (r.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue, f.stringValue)
+    }
+
+    private func copy(_ s: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+    }
+
+    @objc private func roomCreate() {
+        let codigo = SalaCodigo.nuevo()
+        enterRoom(codigo)
+        let b = SalaCodigo.bonito(codigo)
+        copy(b)
+        log("Sala creada: \(b)")
+        askText("Sala creada", "Ya copié el código. Pásaselo a tus compañeros que usan Intérprete en esta reunión: ellos lo pegan en «Sala de equipo > Unirme con un código».",
+                value: b, editable: false, buttons: ["Listo"])
+    }
+
+    @objc private func roomJoin() {
+        let r = askText("Unirme a una sala", "Pega el código de sala que te pasó tu compañero.", buttons: ["Unirme", "Cancelar"])
+        guard r.button == 0 else { return }
+        let codigo = SalaCodigo.limpiar(r.text)
+        guard !codigo.isEmpty else {
+            notify("Sala de equipo", "Ese código no es válido. Son 8 letras y números, por ejemplo ABCD-2345.")
+            return
+        }
+        enterRoom(codigo)
+        notify("Sala de equipo", "Entraste a la sala \(SalaCodigo.bonito(codigo)).")
+    }
+
+    @objc private func roomShow() {
+        guard let s = Sala.actual else { return }
+        let b = SalaCodigo.bonito(s.codigo)
+        let r = askText("Código de tu sala", "Para compartirlo con los compañeros de la reunión que usan Intérprete.",
+                        value: b, editable: false, buttons: ["Copiar", "Cerrar"])
+        if r.button == 0 { copy(b) }
+    }
+
+    @objc private func roomLeave() {
+        enterRoom("")
+        notify("Sala de equipo", "Saliste de la sala.")
     }
 
     @objc private func toggleTranslate() {

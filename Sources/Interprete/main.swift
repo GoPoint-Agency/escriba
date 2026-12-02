@@ -94,6 +94,22 @@ enum CLI {
                 try await TranslateSim.run(input: URL(fileURLWithPath: args[2]), output: URL(fileURLWithPath: args[3]),
                                            language: args.count > 4 ? args[4] : Config.translateTo)
             }
+        case "--probar-filtros":
+            // Pruebas sin red del filtro de repetición, la sala de equipo y el nivelador (los casos de la versión Windows)
+            return FilterTests.run()
+        case "--normalizar":
+            // Una línea de texto por línea de entrada -> sus palabras comparables en JSON (para cotejar con Windows)
+            while let line = readLine() {
+                let d = try! JSONSerialization.data(withJSONObject: normWords(line))
+                print(String(data: d, encoding: .utf8)!)
+            }
+            return 0
+        case "--sala-probar":
+            // --sala-probar <código> <segundos> <escuchar|emitir> [espera_s]: prueba la sala de equipo contra el servidor
+            guard args.count > 4 else { print("uso: --sala-probar <código> <segundos> <escuchar|emitir> [espera_s]"); return 1 }
+            let codigo = SalaCodigo.limpiar(args[2])
+            guard !codigo.isEmpty else { print("código no válido"); return 1 }
+            return RoomTest.run(codigo: codigo, seconds: Double(args[3]) ?? 30, mode: args[4], idle: args.count > 5 ? Double(args[5]) ?? 0 : 0)
         case "--probar-microfono-virtual":
             // Baja y revisa el instalador del micrófono virtual, sin instalarlo.
             return wait {
@@ -102,7 +118,7 @@ enum CLI {
                 print("Comando: \(VirtualMicInstaller.installCommand(pkg))")
             }
         default:
-            print("Comandos: --traducir <audio> [salida.wav] [idioma], --simular, --reproducir, --escuchar, --apps-microfono, --que-microfono, --probar-microfono-virtual")
+            print("Comandos: --traducir <audio> [salida.wav] [idioma], --simular, --reproducir, --escuchar, --apps-microfono, --que-microfono, --probar-microfono-virtual, --probar-filtros, --normalizar, --sala-probar")
             return 1
         }
     }

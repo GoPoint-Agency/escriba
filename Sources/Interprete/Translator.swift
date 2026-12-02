@@ -52,6 +52,8 @@ final class TranslateSocket {
     var onSource: ((String) -> Void)?
     /// La conexión terminó sola. Trae el motivo en palabras simples.
     var onDropped: ((String) -> Void)?
+    /// Filtro de repetición y de sala de equipo: decide qué voz traducida se reproduce. Necesita `sourceTranscript`.
+    var guardian: EchoGuard?
 
     private var task: URLSessionWebSocketTask?
     /// Cola de la conexión: aquí llegan la voz y el texto traducidos (y se llama a `onAudio`).
@@ -218,11 +220,15 @@ final class TranslateSocket {
                 let p = raw.bindMemory(to: Int16.self)
                 for i in 0..<out.count { out[i] = Float(Int16(littleEndian: p[i])) / 32768 }
             }
+            if let g = guardian {
+                guard let kept = g.audio(out) else { return }
+                out = kept
+            }
             onAudio?(out)
         case "session.output_transcript.delta", "response.output_audio_transcript.delta":
-            if let t = j["delta"] as? String { onText?(t) }
+            if let t = j["delta"] as? String { guardian?.translated(t); onText?(t) }
         case "session.input_transcript.delta":
-            if let t = j["delta"] as? String { onSource?(t) }
+            if let t = j["delta"] as? String { guardian?.source(t); onSource?(t) }
         case "session.closed":
             finish(closing ? nil : "OpenAI cerró la traducción.")
         case "error":
@@ -273,6 +279,8 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
     private let meter = LatencyMeter()
     /// La voz que entrega el modelo a veces llega baja: se nivela antes de reproducirla.
     private let outAgc = Agc(target: 0.5, maxGain: 6, release: 1)
+    /// No repetir lo que ya viene en tu idioma ni traducir de vuelta a los compañeros de la sala.
+    private var guardian: EchoGuard?
     private var stream: SCStream?
     private let engine = AVAudioEngine()
     private var voiceNode: AVAudioSourceNode?
@@ -299,10 +307,18 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
     func start(language: String) async throws {
         let p = playout
         let agc = outAgc
+        // Si alguien ya habla en tu idioma, no se repite: esa voz se deja pasar tal cual. Con sala de equipo, lo que
+        // emite un compañero tampoco se traduce de vuelta.
+        let sala = Sala.actual
+        let same = Config.noRepeatMyLanguage
+        if same || sala != nil {
+            guardian = EchoGuard(compas: sala?.compas, sameLanguage: same)
+            socket.guardian = guardian
+        }
         socket.onAudio = { p.push(agc.apply($0)) }
         socket.onText = { [weak self] t in DispatchQueue.main.async { self?.chars += t.count; self?.testText += t; self?.onText?(t) } }
         socket.onDropped = { [weak self] m in self?.autoStop(m) }
-        try await socket.connect(language: language)
+        try await socket.connect(language: language, sourceTranscript: guardian != nil)
         do {
             // La voz traducida sale por aquí: el audio le pide a la cola lo que toca sonar en cada instante.
             let node = AVAudioSourceNode(format: mono24k) { _, _, frames, abl -> OSStatus in
@@ -416,6 +432,8 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
     private func pump() {
         feeder.tick()
         meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut)
+        // Quien habla ya lo hace en tu idioma (o es un compañero de la sala): el original se oye a volumen normal.
+        if let g = guardian, let r = ring { r.setPassthrough(g.sameLanguage) }
         if Date().timeIntervalSince(max(feeder.lastSpeech, startDate)) > LiveTranslator.idleLimit {
             autoStop("Pasaron 10 minutos sin que nadie hablara, así que detuve la traducción.")
         }
@@ -455,6 +473,10 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
         activity = nil
         let gain = socket.q.sync { outAgc.gain }
         log("Traducción en vivo detenida a los \(reloj(Date().timeIntervalSince(startDate))): \(Int(speech)) s de voz original, \(Int(Double(st.loudOut) / kTR)) s de voz traducida, \(chars) letras, ganancia de salida x\(String(format: "%.1f", gain))")
+        if let g = guardian {
+            log("Traducción en vivo: \(Int(g.skipped)) s de voz que ya venía en tu idioma no se repitieron")
+            if g.compas != nil { log("Traducción en vivo: \(Int(g.skippedTeam)) s de traducción de compañeros de la sala no se tradujeron de vuelta") }
+        }
         log("Traducción en vivo, retraso: \(delay ?? "sin frases que medir"). \(Playout.describe(st))")
         if ProcessInfo.processInfo.environment["ESCRIBA_PRUEBA"] != nil { log("Texto de prueba: \(testText)") }
     }
@@ -533,6 +555,9 @@ enum TranslateTest {
         let last = Double(samples.lastIndex(where: { abs($0) > 0.02 }) ?? 0) / kTR
         print("Entrada: \(String(format: "%.1f", Double(samples.count) / kTR)) s; voz entre \(String(format: "%.1f", onset)) y \(String(format: "%.1f", last)) s")
         let socket = TranslateSocket()
+        // ESCRIBA_FILTRO=1: con el filtro de «no repetir lo que ya viene en el idioma de destino».
+        let filtro = ProcessInfo.processInfo.environment["ESCRIBA_FILTRO"] != nil ? EchoGuard() : nil
+        socket.guardian = filtro
         let lock = NSLock()
         var out: [Float] = []
         var text = "", source = ""
@@ -585,6 +610,7 @@ enum TranslateTest {
         print("Original: \(source)")
         print("Traducción: \(text)")
         print("Voz traducida: \(String(format: "%.1f", Double(out.count) / kTR)) s")
+        if let filtro { print(String(format: "Filtro de repetición: %.1f s de voz que ya venía en el idioma de destino no se reprodujeron", filtro.skipped)) }
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: kTR, AVNumberOfChannelsKey: 1,
                                        AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
         let f = try AVAudioFile(forWriting: output, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -614,6 +640,9 @@ enum TranslateSim {
         try file.read(into: buf)
         let samples = Mono24Converter().convert(buf) + [Float](repeating: 0, count: Int(kTR * tailSeconds))
         let socket = TranslateSocket()
+        let filtro = env["ESCRIBA_FILTRO"] != nil ? EchoGuard() : nil
+        socket.guardian = filtro
+        var through = 0
         let feeder = Feeder(socket: socket)
         let playout = Playout(speedUp: fast, cushion: Double(env["ESCRIBA_COLCHON_MS"] ?? "").map { $0 / 1000 } ?? 0.25)
         let meter = LatencyMeter()
@@ -628,7 +657,7 @@ enum TranslateSim {
         }
         socket.onText = { t in lock.lock(); text += t; lock.unlock() }
         socket.onDropped = { m in print("Corte: \(m)") }
-        try await socket.connect(language: language)
+        try await socket.connect(language: language, sourceTranscript: filtro != nil)
         // Reloj de 10 ms: entra audio «capturado» y sale lo que sonaría.
         let block = 240
         var heard = [Float](repeating: 0, count: samples.count)
@@ -642,7 +671,10 @@ enum TranslateSim {
             if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
             feeder.ingest(Array(samples[(k * block)..<((k + 1) * block)]))
             heard.withUnsafeMutableBufferPointer { p in playout.pull(p.baseAddress! + k * block, block) }
-            if k % 5 == 0 { feeder.tick(); meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut) }
+            if k % 5 == 0 {
+                feeder.tick(); meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut)
+                if filtro?.sameLanguage == true { through += 5 }
+            }
             k += 1
         }
         let st = playout.snapshot
@@ -663,6 +695,9 @@ enum TranslateSim {
         print(String(format: "Enviado %.1f s (%.1f s con voz) para %.1f s reales", feeder.sentSeconds, feeder.speechSeconds, Double(samples.count) / kTR))
         print("Medidor: \(meter.summary ?? "sin datos")")
         print(Playout.describe(st))
+        if let filtro {
+            print(String(format: "Filtro de repetición: %.1f s de voz no se reprodujeron; el original habría sonado a volumen normal %.1f s", filtro.skipped, Double(through) / 100))
+        }
         let base = output.deletingPathExtension()
         try? ("llegada_s,muestras\n" + arrivals.map { String(format: "%.3f,%d", $0.0, $0.1) }.joined(separator: "\n") + "\n")
             .write(to: base.appendingPathExtension("llegadas.csv"), atomically: true, encoding: .utf8)

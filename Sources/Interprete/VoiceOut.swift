@@ -178,7 +178,10 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         let p = playout
         let agc = outAgc
         socket.onAudio = { p.push(agc.apply($0)) }
-        socket.onText = { [weak self] t in self?.queue.async { self?.chars += t.count; self?.testText += t } }
+        socket.onText = { [weak self] t in
+            Sala.actual?.dije(t)   // sala de equipo: los compañeros saben qué palabras salen por tu micrófono
+            self?.queue.async { self?.chars += t.count; self?.testText += t }
+        }
         socket.onDropped = { [weak self] m in self?.autoStop(m) }
         try await socket.connect(language: language, voice: Config.fixedVoice)
         do {
@@ -258,7 +261,7 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
 
     /// Cuánto se oye tu voz original por debajo de la traducción (0 la apaga). Mientras suena la traducción baja a la mitad.
     func setOwnVoice(_ volume: Double, immediately: Bool = false) {
-        let v = Float(max(0, min(0.5, volume)))
+        let v = Float(max(0, min(1, volume)))
         ownVoice.setLevels(idle: v, ducked: v * 0.5, immediately: immediately)
     }
 
@@ -275,6 +278,8 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         }
         feeder.tick()
         meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut)
+        // Sala de equipo: «esto lo estoy emitiendo yo», para que los compañeros no lo traduzcan de vuelta.
+        Sala.actual?.emitiendo(playout.speaking)
         if Date().timeIntervalSince(max(feeder.lastSpeech, startDate)) > VoiceTranslator.idleLimit {
             autoStop("Pasaron 10 minutos sin que hablaras, así que detuve la traducción de tu voz.")
         }
@@ -295,6 +300,7 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         stopped = true
         timer?.cancel()
         timer = nil
+        Sala.actual?.emitiendo(false)
         capture?.stopRunning()
         capture = nil
         if let r = realMic, AudioDevices.realMicUID != nil {
