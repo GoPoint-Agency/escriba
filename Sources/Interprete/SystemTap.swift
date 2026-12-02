@@ -123,6 +123,7 @@ final class AudioRing {
     private var gain: Float = 1
     private var idleGain: Float = 1
     private var duckedGain: Float = 1
+    private var through = false
     private let down: Float     // baja en unos 40 ms
     private let up: Float       // vuelve en unos 300 ms
 
@@ -156,13 +157,18 @@ final class AudioRing {
         if immediately { gain = idle }
     }
 
+    /// Quien habla ya lo hace en tu idioma (o es un compañero de la sala): el original suena a volumen normal.
+    func setPassthrough(_ on: Bool) {
+        lock.lock(); through = on; lock.unlock()
+    }
+
     /// Lee aplicando el volumen del original, con transiciones suaves.
     func read(_ out: UnsafeMutablePointer<Float>, _ n: Int, ducked: Bool) {
         lock.lock(); defer { lock.unlock() }
         let have = buf.count - head
         if !primed { primed = have >= cushion }
         let k = primed ? min(n, have) : 0
-        let target = ducked ? duckedGain : idleGain
+        let target: Float = through ? 1 : (ducked ? duckedGain : idleGain)
         let coef = target < gain ? down : up
         for i in 0..<k {
             gain += (target - gain) * coef

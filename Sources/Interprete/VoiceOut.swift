@@ -148,6 +148,10 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
     private lazy var feeder = Feeder(socket: socket)
     private let playout = Playout(speedUp: Config.catchUp)
     private let meter = LatencyMeter()
+    /// La voz que entrega el modelo a veces llega baja: se nivela antes de mandarla a la reunión.
+    private let outAgc = Agc(target: 0.5, maxGain: 6, release: 1)
+    /// Muchos micrófonos entregan la voz baja, y el modelo contesta igual de bajo: se nivela lo que se le manda.
+    private let micAgc = Agc()
     /// Tu voz original, para que quien escucha la oiga bajito por debajo de la traducción (como en una interpretación real).
     private let ownVoice = AudioRing(sampleRate: kTR, cushion: 0.04, limit: 0.4)
     private var activity: NSObjectProtocol?
@@ -172,8 +176,12 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         micName = real.name
         deviceName = mic.name
         let p = playout
-        socket.onAudio = { p.push($0) }
-        socket.onText = { [weak self] t in self?.queue.async { self?.chars += t.count; self?.testText += t } }
+        let agc = outAgc
+        socket.onAudio = { p.push(agc.apply($0)) }
+        socket.onText = { [weak self] t in
+            Sala.actual?.dije(t)   // sala de equipo: los compañeros saben qué palabras salen por tu micrófono
+            self?.queue.async { self?.chars += t.count; self?.testText += t }
+        }
         socket.onDropped = { [weak self] m in self?.autoStop(m) }
         try await socket.connect(language: language, voice: Config.fixedVoice)
         do {
@@ -247,13 +255,13 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
     }
 
     private func ingest(_ s: [Float]) {
-        ownVoice.write(s)
-        feeder.ingest(s)
+        ownVoice.write(s)                  // tu voz original de fondo va tal cual
+        feeder.ingest(micAgc.apply(s))
     }
 
     /// Cuánto se oye tu voz original por debajo de la traducción (0 la apaga). Mientras suena la traducción baja a la mitad.
     func setOwnVoice(_ volume: Double, immediately: Bool = false) {
-        let v = Float(max(0, min(0.5, volume)))
+        let v = Float(max(0, min(1, volume)))
         ownVoice.setLevels(idle: v, ducked: v * 0.5, immediately: immediately)
     }
 
@@ -270,6 +278,8 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         }
         feeder.tick()
         meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut)
+        // Sala de equipo: «esto lo estoy emitiendo yo», para que los compañeros no lo traduzcan de vuelta.
+        Sala.actual?.emitiendo(playout.speaking)
         if Date().timeIntervalSince(max(feeder.lastSpeech, startDate)) > VoiceTranslator.idleLimit {
             autoStop("Pasaron 10 minutos sin que hablaras, así que detuve la traducción de tu voz.")
         }
@@ -290,6 +300,7 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         stopped = true
         timer?.cancel()
         timer = nil
+        Sala.actual?.emitiendo(false)
         capture?.stopRunning()
         capture = nil
         if let r = realMic, AudioDevices.realMicUID != nil {
@@ -306,8 +317,9 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
         activity = nil
         AudioDevices.removeBridge()
         bridge = nil
-        let (c, t, speech, pk, delay) = queue.sync { (chars, testText, feeder.speechSeconds, feeder.peak, meter.summary) }
-        log("Traducción de mi voz detenida a los \(reloj(Date().timeIntervalSince(startDate))): \(Int(speech)) s hablando, \(Int(Double(st.loudOut) / kTR)) s de voz traducida, \(c) letras, pico del micrófono \(String(format: "%.3f", pk)) en \(callbacks) entregas")
+        let (c, t, speech, pk, delay, mg) = queue.sync { (chars, testText, feeder.speechSeconds, feeder.peak, meter.summary, micAgc.gain) }
+        let og = socket.q.sync { outAgc.gain }
+        log("Traducción de mi voz detenida a los \(reloj(Date().timeIntervalSince(startDate))): \(Int(speech)) s hablando, \(Int(Double(st.loudOut) / kTR)) s de voz traducida, \(c) letras, pico del micrófono \(String(format: "%.3f", pk)) en \(callbacks) entregas, ganancia del micrófono x\(String(format: "%.1f", mg)), ganancia de salida x\(String(format: "%.1f", og))")
         log("Traducción de mi voz, retraso: \(delay ?? "sin frases que medir"). \(Playout.describe(st))")
         if ProcessInfo.processInfo.environment["ESCRIBA_PRUEBA"] != nil { log("Texto de prueba: \(t)") }
     }
