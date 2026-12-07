@@ -44,6 +44,7 @@ class Ducker:
         self.level = max(0.0, min(1.0, level))
         self.speaking = False
         self.passthrough = False        # quien habla ya lo hace en tu idioma: se le oye a volumen normal
+        self.mute = False               # habla un compañero de la sala: su voz suena por la sala, la llamada calla
         self._orig = {}
         self._run = False
         self._thread = None
@@ -63,13 +64,20 @@ class Ducker:
         except Exception:
             pass
         last = None
+        sessions, listed, applied = [], 0.0, {}
         while self._run:
             try:
-                for pid, vol in _sessions():
+                now = time.monotonic()
+                if now - listed > 1.0:                  # la lista de apps cambia poco: se pide una vez por segundo
+                    sessions, listed = _sessions(), now
+                factor = 0.0 if self.mute else (1.0 if self.passthrough else self.level)
+                for pid, vol in sessions:
                     if pid not in self._orig:
                         self._orig[pid] = vol.GetMasterVolume()
                         Config.update(volumenes_previos={str(k): v for k, v in self._orig.items()})
-                    vol.SetMasterVolume(self._orig[pid] * (1.0 if self.passthrough else self.level), None)
+                    if applied.get(pid) != factor:
+                        vol.SetMasterVolume(self._orig[pid] * factor, None)
+                        applied[pid] = factor
                 if last is None:
                     log(f"Volumen de la llamada original al {int(self.level * 100)} % en {len(self._orig)} aplicaciones")
                 last = self.level
@@ -77,7 +85,8 @@ class Ducker:
                 if last is None:
                     log(f"No pude bajar el volumen de la llamada: {e}")
                     return
-            time.sleep(0.25)
+                applied = {}
+            time.sleep(0.05)
         try:
             for pid, vol in _sessions():
                 if pid in self._orig:

@@ -283,6 +283,10 @@ class App:
             Item("Unirme con un código…", hilo(self.room_join), visible=fuera),
             Item("Ver el código de mi sala…", hilo(self.room_show), visible=en),
             Item("Salir de la sala", self.room_leave, visible=en),
+            Item("Mandar mi voz original a la sala", self.toggle_cfg("voz_a_la_sala"),
+                 checked=lambda _: bool(Config.get("voz_a_la_sala"))),
+            Item("Oír a mis compañeros con su propia voz", self.toggle_cfg("voz_de_la_sala"),
+                 checked=lambda _: bool(Config.get("voz_de_la_sala"))),
             Item("Para reuniones donde varios usan Intérprete", None, enabled=False),
         )
         return Menu(
@@ -307,6 +311,14 @@ class App:
             Item(f"Intérprete {VERSION}", None, enabled=False),
             Item("Salir", self.quit),
         )
+
+    def toggle_cfg(self, key):
+        def f(*_):
+            Config.update(**{key: not Config.get(key)})
+            if self.listen or self.voice:
+                self.notify("Sala de equipo", "Para que el cambio se aplique, detén y vuelve a activar la traducción.")
+            self.refresh()
+        return f
 
     def toggle_echo(self, *_):
         Config.update(no_repetir_mi_idioma=not Config.get("no_repetir_mi_idioma"))

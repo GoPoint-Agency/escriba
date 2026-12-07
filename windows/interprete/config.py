@@ -26,6 +26,9 @@ class Config:
         "volumen_original": 0.10,      # cuánto se oye a los demás por debajo de la traducción
         "no_repetir_mi_idioma": True,  # si alguien ya habla en tu idioma, no se traduce ni se repite
         "sala_codigo": "",             # sala de equipo: código compartido con los compañeros que usan Intérprete
+        "voz_a_la_sala": True,         # tu voz original va a los compañeros de la sala (ellos la oyen en vez de tu traducción)
+        "voz_de_la_sala": True,        # oír la voz original de los compañeros y callar la llamada mientras hablan
+        "volumen_companeros": 1.0,     # volumen de la voz original de los compañeros
         "microfono": "",               # parte del nombre; vacío = el del sistema
         "microfono_virtual": "CABLE Input",
     }

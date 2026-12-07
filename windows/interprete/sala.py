@@ -3,19 +3,65 @@
 Cuando un compañero habla con Intérprete, a la llamada sale su voz y la traducción. Sin sala, el Intérprete de
 los demás compañeros toma esa traducción por alguien que habla otro idioma y la traduce de vuelta. Con sala,
 cada app avisa «esto lo estoy emitiendo yo» (y las palabras de lo que emite) y las otras no lo traducen.
-Por el servidor viajan solo esos avisos; el audio no.
+
+Voz original entre compañeros (7-dic-2026): además, cada app manda por la sala la voz de su micrófono tal cual
+(16 kHz, trozos de 40 ms, solo mientras hay voz). Las apps de los compañeros la hacen sonar y, mientras tanto,
+silencian lo que llega por la llamada de ese compañero (su traducción). Así entre compañeros se escuchan con su
+propia voz, y el cliente sigue escuchando la traducción por la llamada. El servidor la reenvía sin guardarla.
 """
 import asyncio
+import base64
 import json
 import os
 import secrets
 import threading
 import time
 
+import numpy as np
+
 from . import core
+
+VOZ_RATE = 16000
+VOZ_TROZO = VOZ_RATE * 40 // 1000       # 40 ms
 
 SERVIDOR = os.environ.get("INTERPRETE_SALA_URL", "wss://sala.31-97-248-157.sslip.io")
 LETRAS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # sin 0, O, 1 ni I: se dictan por teléfono sin confundirse
+
+
+def a_16k(x):
+    """24 kHz -> 16 kHz (la voz no necesita más para entenderse)."""
+    n = len(x) * 2 // 3
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    return np.interp(np.arange(n) * 1.5, np.arange(len(x)), x).astype(np.float32)
+
+
+def a_24k(x):
+    n = len(x) * 3 // 2
+    return np.interp(np.arange(n) / 1.5, np.arange(len(x)), x).astype(np.float32)
+
+
+class Compuerta:
+    """Decide qué trozos de 40 ms de tu micrófono se mandan: solo con voz, con un poco antes y después."""
+    UMBRAL = 0.012
+    COLA = 0.6          # segundos que se sigue mandando después del último trozo con voz
+    PREVIO = 3          # trozos de silencio que se guardan para no cortar el comienzo de la palabra
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._last = -1e9
+        self._prev = []
+
+    def pasar(self, trozo):
+        """Devuelve la lista de trozos a mandar ahora (puede estar vacía)."""
+        now = self._clock()
+        if len(trozo) and float(np.max(np.abs(trozo))) > self.UMBRAL:
+            self._last = now
+        if now - self._last < self.COLA:
+            out, self._prev = self._prev + [trozo], []
+            return out
+        self._prev = (self._prev + [trozo])[-self.PREVIO:]
+        return []
 
 
 def nuevo_codigo():
@@ -36,6 +82,7 @@ class Compas:
     """Lo que se sabe de los compañeros de la sala. Sin red: se prueba sola y la usa EchoGuard."""
 
     COLA = 1.2          # segundos que se sigue contando la voz de un compañero después de que avisa que calló
+    VOZ_RECIENTE = 0.6  # la voz original de un compañero cuenta como «está hablando» este rato después del último trozo
     VIGENCIA = 4.0      # un «estoy hablando» sin renovar caduca (por si se pierde el aviso de que calló)
     MEMORIA = 14.0      # cuánto se recuerdan las palabras que emitió un compañero
 
@@ -46,6 +93,8 @@ class Compas:
         self._off = -1e9        # último «callé»
         self._words = []        # (momento, palabra) de lo que los compañeros emiten traducido
         self.conectados = 0
+        self._au = {}           # compañero -> Ring con su voz original, ya a 24 kHz
+        self._au_last = -1e9    # último trozo de voz original recibido
 
     def voz(self, quien, on):
         with self._lock:
@@ -64,12 +113,41 @@ class Compas:
     def vaciar(self):
         with self._lock:
             self._on, self._words, self._off = {}, [], -1e9
+            self._au, self._au_last = {}, -1e9
+
+    def voz_original(self, quien, pcm16):
+        """Trozo de la voz original de un compañero (PCM 16 bits a 16 kHz)."""
+        x = np.frombuffer(pcm16[:len(pcm16) // 2 * 2], dtype="<i2").astype(np.float32) / 32768
+        if not len(x):
+            return
+        y = a_24k(x)
+        with self._lock:
+            r = self._au.get(quien)
+            if r is None:
+                r = self._au[quien] = core.Ring(cushion=0.12, limit=1.5)
+            self._au_last = self._clock()
+        r.write(y)
+
+    def oyendo_voz(self):
+        """Llegó voz original de un compañero hace muy poco."""
+        with self._lock:
+            return self._clock() - self._au_last < self.VOZ_RECIENTE
+
+    def leer_voz(self, n):
+        """Mezcla de la voz original de los compañeros: siempre n muestras (silencio si no hay)."""
+        with self._lock:
+            rings = list(self._au.values())
+        out = np.zeros(n, dtype=np.float32)
+        for r in rings:
+            out += r.read(n)
+        return out
 
     def hablando(self):
-        """Un compañero está emitiendo su traducción ahora (o recién terminó)."""
+        """Un compañero está hablando o emitiendo su traducción ahora (o recién terminó)."""
         with self._lock:
             now = self._clock()
-            return any(now - t < self.VIGENCIA for t in self._on.values()) or now - self._off < self.COLA
+            return (any(now - t < self.VIGENCIA for t in self._on.values()) or now - self._off < self.COLA
+                    or now - self._au_last < self.VOZ_RECIENTE)
 
     def palabras(self):
         with self._lock:
@@ -92,6 +170,9 @@ class Sala:
         self._speaking = False
         self._last_voz = 0.0
         self._tail = ""
+        self._voz_buf = np.zeros(0, dtype=np.float32)
+        self._voz_seq = 0
+        self._compuerta = Compuerta()
         self.conectada = False
         self._thread = threading.Thread(target=self._run, name="interprete.sala", daemon=True)
         self._thread.start()
@@ -115,6 +196,19 @@ class Sala:
         words = [w for w in core._norm(text[:cut]) if len(w) >= 4 or ord(w[0]) >= 0x2E80]
         if words:
             self._send({"t": "txt", "w": words[:20]})
+
+    def mi_voz(self, samples):
+        """Voz de tu micrófono (24 kHz). Se manda a los compañeros, en trozos de 40 ms y solo mientras hay voz."""
+        if not self.conectada:
+            self._voz_buf = np.zeros(0, dtype=np.float32)
+            return
+        self._voz_buf = np.concatenate([self._voz_buf, a_16k(np.asarray(samples, dtype=np.float32))])
+        while len(self._voz_buf) >= VOZ_TROZO:
+            trozo, self._voz_buf = self._voz_buf[:VOZ_TROZO], self._voz_buf[VOZ_TROZO:]
+            for t in self._compuerta.pasar(trozo):
+                pcm = (np.clip(t, -1, 1) * 32767).astype("<i2").tobytes()
+                self._voz_seq += 1
+                self._send({"t": "au", "s": self._voz_seq, "a": base64.b64encode(pcm).decode()})
 
     def _send(self, msg):
         loop, q = self._loop, self._queue
@@ -152,7 +246,8 @@ class Sala:
         while self._running:
             try:
                 async with connect(self._url, open_timeout=10, ping_interval=20, ping_timeout=20,
-                                              max_size=4096) as ws:
+                                              max_size=8192) as ws:
+                    await ws.send(json.dumps({"t": "hola", "au": 1}))
                     self.conectada = True
                     wait = 1.0
                     self._log(f"Sala {bonito(self.codigo)}: conectada")
@@ -198,6 +293,11 @@ class Sala:
             self.compas.voz(j.get("de"), bool(j.get("on")))
         elif t == "txt" and isinstance(j.get("w"), list):
             self.compas.texto(j["w"])
+        elif t == "au" and isinstance(j.get("a"), str):
+            try:
+                self.compas.voz_original(j.get("de"), base64.b64decode(j["a"]))
+            except (ValueError, TypeError):
+                pass
 
     def close(self):
         self._running = False

@@ -285,5 +285,96 @@ class SalaDeEquipo(unittest.TestCase):
         self.compas.voz(3, True)
         self.assertIsNone(g.audio(self.audio))
 
+
+class VozOriginalPorLaSala(unittest.TestCase):
+    """Entre compañeros se oye la voz original por la sala y la llamada calla mientras hablan."""
+
+    def setUp(self):
+        from interprete import sala
+        self.sala = sala
+        self.reloj = Reloj()
+
+    def test_compuerta_solo_con_voz_y_con_previo(self):
+        c = self.sala.Compuerta(clock=self.reloj)
+        silencio = np.zeros(640, dtype=np.float32)
+        voz = np.full(640, 0.2, dtype=np.float32)
+        for _ in range(5):
+            self.assertEqual(c.pasar(silencio), [])
+            self.reloj.t += 0.04
+        salida = c.pasar(voz)
+        self.assertEqual(len(salida), 1 + c.PREVIO)        # arranca con un poco de antes para no cortar la palabra
+        self.reloj.t += 0.3
+        self.assertEqual(len(c.pasar(silencio)), 1)        # cola: sigue un rato después
+        self.reloj.t += 1.0
+        self.assertEqual(c.pasar(silencio), [])
+
+    def test_remuestreo_ida_y_vuelta(self):
+        x = np.sin(np.arange(2400) / 24000 * 2 * np.pi * 300).astype(np.float32)
+        y = self.sala.a_24k(self.sala.a_16k(x))
+        self.assertEqual(len(self.sala.a_16k(x)), 1600)
+        self.assertLess(float(np.max(np.abs(y[50:-50] - x[50:len(y) - 50]))), 0.05)
+
+    def test_voz_de_companero_suena_y_cuenta_como_hablando(self):
+        compas = self.sala.Compas(clock=self.reloj)
+        self.assertFalse(compas.hablando())
+        pcm = (np.full(640, 0.25) * 32767).astype("<i2").tobytes()
+        for _ in range(10):                                # 400 ms de voz: supera el colchón
+            compas.voz_original(2, pcm)
+        self.assertTrue(compas.oyendo_voz())
+        self.assertTrue(compas.hablando())
+        out = compas.leer_voz(2400)
+        self.assertGreater(float(np.max(out)), 0.2)
+        self.reloj.t += 2
+        self.assertFalse(compas.oyendo_voz())
+        self.assertFalse(compas.hablando())
+
+    def test_guard_no_traduce_mientras_llega_voz_de_companero(self):
+        compas = self.sala.Compas(clock=self.reloj)
+        g = core.EchoGuard(clock=self.reloj, compas=compas)
+        compas.voz_original(3, (np.full(640, 0.25) * 32767).astype("<i2").tobytes())
+        self.assertTrue(g.from_team())
+        self.assertIsNone(g.audio(np.ones(2400, dtype=np.float32)))
+
+
+class ServidorDeSala(unittest.TestCase):
+    """El servidor reenvía la voz solo a quien la pidió; una app de la versión anterior sigue conectada."""
+
+    def test_voz_solo_a_quien_avisa_y_la_anterior_no_se_cae(self):
+        import asyncio, os, sys
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "servidor-sala"))
+        import servidor
+        from websockets.asyncio.client import connect
+
+        async def correr():
+            import websockets
+            async with websockets.serve(servidor.atender, "127.0.0.1", 0, max_size=servidor.MAX_AU_BYTES + 100) as srv:
+                port = srv.sockets[0].getsockname()[1]
+                url = f"ws://127.0.0.1:{port}/s/ABCD2345"
+                async with connect(url, max_size=4096) as vieja, connect(url, max_size=8192) as nueva, \
+                        connect(url, max_size=8192) as emisora:
+                    await nueva.send(json.dumps({"t": "hola", "au": 1}))
+                    await emisora.send(json.dumps({"t": "hola", "au": 1}))
+                    await asyncio.sleep(0.2)
+                    a = base64.b64encode((np.full(640, 1000)).astype("<i2").tobytes()).decode()
+                    for i in range(25):
+                        await emisora.send(json.dumps({"t": "au", "s": i, "a": a}, separators=(",", ":")))
+                    await emisora.send(json.dumps({"t": "voz", "on": True}))
+
+                    async def leer(ws, segundos=1.0):
+                        tipos = []
+                        try:
+                            while True:
+                                tipos.append(json.loads(await asyncio.wait_for(ws.recv(), segundos))["t"])
+                        except asyncio.TimeoutError:
+                            return tipos
+                    tn, tv = await asyncio.gather(leer(nueva), leer(vieja))
+                    self.assertEqual(tn.count("au"), 25)
+                    self.assertIn("voz", tn)
+                    self.assertNotIn("au", tv)                  # la versión anterior no recibe voz
+                    self.assertIn("voz", tv)                    # y sigue recibiendo los avisos
+                    await vieja.send(json.dumps({"t": "voz", "on": False}))   # sigue conectada
+        asyncio.run(correr())
+
+
 if __name__ == "__main__":
     unittest.main()

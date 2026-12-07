@@ -206,6 +206,7 @@ class VoiceOut(_Session):
         self.own_gain = core.Smooth(v, v * 0.5)
         self.chunker = core.Chunker(self.socket.append)
         self.mic_agc = core.Agc()
+        self.to_room = bool(Config.get("voz_a_la_sala"))
         self.running = True
         self.started = time.time()
         self._spawn(self._play, "interprete.microfono-virtual")
@@ -229,6 +230,11 @@ class VoiceOut(_Session):
 
     def _ingest(self, samples):
         self.own.write(samples)
+        # Tu voz tal cual va a los compañeros de la sala, que la escuchan en vez de tu traducción.
+        if self.to_room:
+            sala = salas.actual()
+            if sala:
+                sala.mi_voz(samples)
         # Muchos micrófonos de Windows entregan la voz baja, y el modelo contesta igual de bajo.
         self.chunker.feed(self.mic_agc.apply(samples))
 
@@ -280,6 +286,10 @@ class Listen(_Session):
         sala = salas.actual()
         same = bool(Config.get("no_repetir_mi_idioma"))
         self.guard = core.EchoGuard(compas=sala.compas if sala else None, same_language=same) if (same or sala) else None
+        # Voz original de los compañeros: suena por la sala y, mientras habla uno, se silencia la llamada (que trae
+        # su traducción). Sin sala no cambia nada.
+        self.team = sala.compas if (sala and Config.get("voz_de_la_sala")) else None
+        self.team_gain = float(Config.get("volumen_companeros") or 1.0)
         self._open_socket(Config.get("traducir_a"), guard=self.guard)
         self.agc = core.Agc()
         self.chunker = core.Chunker(self.socket.append)
@@ -295,7 +305,8 @@ class Listen(_Session):
             from . import volumen
             self.duck = volumen.Ducker(float(Config.get("volumen_original") or 0))
             self.duck.start()
-        log(f"{self.name} activa ({Config.get('traducir_a')}): captura {modo} -> {spk.name}")
+        log(f"{self.name} activa ({Config.get('traducir_a')}): captura {modo} -> {spk.name}"
+            + ("; voz original de compañeros por la sala" if self.team is not None else ""))
 
     # Captura -----------------------------------------------------------------------------------------------
 
@@ -346,7 +357,7 @@ class Listen(_Session):
         with mic.recorder(samplerate=core.RATE, channels=1, blocksize=DEV_BLOCK) as rec:
             while self.running:
                 data = np.asarray(rec.record(numframes=BLOCK * 2), dtype=np.float32).reshape(-1)
-                if self.ring.speaking or self.ring.seconds > 0.05:
+                if self.ring.speaking or self.ring.seconds > 0.05 or (self.team is not None and self.team.oyendo_voz()):
                     data = np.zeros_like(data)
                 self._send(data)
 
@@ -371,10 +382,15 @@ class Listen(_Session):
         with self.spk.player(samplerate=core.RATE, channels=1, blocksize=DEV_BLOCK) as p:
             while self.running:
                 block = self.ring.read(BLOCK)
+                team_on = False
+                if self.team is not None:
+                    block = block + self.team.leer_voz(BLOCK) * self.team_gain
+                    team_on = bool(self.guard and self.guard.from_team())
                 if self.duck:
                     self.duck.speaking = self.ring.speaking
+                    self.duck.mute = team_on
                     self.duck.passthrough = bool(self.guard and self.guard.same_language)
-                p.play(block)
+                p.play(np.clip(block, -1, 1))
 
     def set_original_volume(self, v):
         if self.duck:
