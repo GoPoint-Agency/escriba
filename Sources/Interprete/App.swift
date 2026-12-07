@@ -269,6 +269,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         translator?.setOriginalLevels(idle: p.idle, ducked: p.ducked)
     }
 
+    @objc private func toggleVoiceToRoom() {
+        try? Config.update(["voz_a_la_sala": !Config.voiceToRoom])
+        notify("Sala de equipo", "El cambio se aplica la próxima vez que actives la traducción.")
+    }
+
+    @objc private func toggleVoiceFromRoom() {
+        try? Config.update(["voz_de_la_sala": !Config.voiceFromRoom])
+        notify("Sala de equipo", "El cambio se aplica la próxima vez que actives la traducción.")
+    }
+
     @objc private func toggleNoRepeat() {
         try? Config.update(["no_repetir_mi_idioma": !Config.noRepeatMyLanguage])
         if translator != nil { notify("Intérprete", "El cambio se aplica la próxima vez que actives la traducción de lo que escuchas.") }
@@ -294,6 +304,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             add("Ver el código de mi sala…", #selector(roomShow))
             add("Salir de la sala", #selector(roomLeave))
         }
+        let toRoom = NSMenuItem(title: "Mandar mi voz original a la sala", action: #selector(toggleVoiceToRoom), keyEquivalent: "")
+        toRoom.target = self
+        toRoom.state = Config.voiceToRoom ? .on : .off
+        toRoom.toolTip = "Tus compañeros de la sala te escuchan con tu propia voz en vez de tu traducción. El cliente sigue escuchando la traducción por la llamada."
+        sub.addItem(toRoom)
+        let fromRoom = NSMenuItem(title: "Oír a mis compañeros con su propia voz", action: #selector(toggleVoiceFromRoom), keyEquivalent: "")
+        fromRoom.target = self
+        fromRoom.state = Config.voiceFromRoom ? .on : .off
+        fromRoom.toolTip = "Mientras habla un compañero de la sala, suena su voz original y se calla lo que llega por la llamada (su traducción)."
+        sub.addItem(fromRoom)
         let info = NSMenuItem(title: "Para reuniones donde varios usan Intérprete", action: nil, keyEquivalent: "")
         info.isEnabled = false
         sub.addItem(info)

@@ -211,6 +211,13 @@ final class EchoGuard {
         return samples
     }
 
+    /// Habla un compañero de la sala (su voz original o su traducción). Con la voz original por la sala, mientras sea
+    /// cierto la llamada se silencia: lo que trae es su traducción, y su voz ya suena por la sala.
+    var teamActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return compas != nil && fromTeam()
+    }
+
     /// Cierto mientras quien habla ya lo hace en el idioma de quien escucha (o es un compañero de la sala):
     /// el original debe oírse a volumen normal.
     var sameLanguage: Bool {

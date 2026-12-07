@@ -287,6 +287,9 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
     private let outAgc = Agc(target: 0.5, maxGain: 6, release: 1)
     /// No repetir lo que ya viene en tu idioma ni traducir de vuelta a los compañeros de la sala.
     private var guardian: EchoGuard?
+    /// Voz original de los compañeros de la sala: suena aquí y, mientras habla uno, la llamada se calla.
+    private var team: Compas?
+    private var teamNode: AVAudioSourceNode?
     private var stream: SCStream?
     private let engine = AVAudioEngine()
     private var voiceNode: AVAudioSourceNode?
@@ -321,6 +324,7 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
             guardian = EchoGuard(compas: sala?.compas, sameLanguage: same)
             socket.guardian = guardian
         }
+        if let s = sala, Config.voiceFromRoom { team = s.compas }
         socket.onAudio = { p.push(agc.apply($0)) }
         socket.onText = { [weak self] t in DispatchQueue.main.async { self?.chars += t.count; self?.testText += t; self?.onText?(t) } }
         socket.onDropped = { [weak self] m in self?.autoStop(m) }
@@ -335,8 +339,26 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
             engine.attach(node)
             engine.connect(node, to: engine.mainMixerNode, format: mono24k)
             voiceNode = node
+            if let c = team {
+                // La voz de los compañeros entra directo desde la sala. Esta app se excluye de su propia captura,
+                // así que no vuelve a traducirse.
+                let tn = AVAudioSourceNode(format: mono24k) { _, _, frames, abl -> OSStatus in
+                    let l = UnsafeMutableAudioBufferListPointer(abl)
+                    if let out = l[0].mData?.assumingMemoryBound(to: Float.self) {
+                        for i in 0..<Int(frames) { out[i] = 0 }
+                        c.leerVoz(out, Int(frames))
+                    }
+                    return noErr
+                }
+                engine.attach(tn)
+                engine.connect(tn, to: engine.mainMixerNode, format: mono24k)
+                teamNode = tn
+            }
             try engine.start()
-            if !startTap() { try await startSystemAudio() }
+            if !startTap() {
+                if team != nil { log("Traducción: sin captura por proceso no puedo callar la llamada mientras hablan los compañeros; los vas a oír dos veces (su voz y su traducción)") }
+                try await startSystemAudio()
+            }
         } catch {
             engine.stop()
             await socket.close()
@@ -359,7 +381,7 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
         t.setEventHandler { [weak self] in self?.pump() }
         t.resume()
         timer = t
-        log("Traducción en vivo activa (\(language))")
+        log("Traducción en vivo activa (\(language))\(team != nil ? "; voz original de compañeros por la sala" : "")")
     }
 
     private func startSystemAudio() async throws {
@@ -383,7 +405,9 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Captura que además baja el volumen del original (macOS 14.2 o más nuevo). Si no se puede, se usa la otra.
     private func startTap() -> Bool {
-        guard #available(macOS 14.2, *), Config.originalVolume < 0.99 else { return false }
+        // Con la voz original de los compañeros hace falta esta captura aunque el original vaya al 100 %: es la única que
+        // deja callar la llamada mientras habla un compañero.
+        guard #available(macOS 14.2, *), Config.originalVolume < 0.99 || team != nil else { return false }
         let tap = SystemTap(queue: queue)
         do {
             try tap.start(mute: true)
@@ -439,7 +463,11 @@ final class LiveTranslator: NSObject, SCStreamOutput, SCStreamDelegate {
         feeder.tick()
         meter.tick(lastSpeech: feeder.lastSpeech, sinceLoudOut: playout.sinceLoudOut)
         // Quien habla ya lo hace en tu idioma (o es un compañero de la sala): el original se oye a volumen normal.
-        if let g = guardian, let r = ring { r.setPassthrough(g.sameLanguage) }
+        if let g = guardian, let r = ring {
+            r.setPassthrough(g.sameLanguage)
+            // Habla un compañero: su voz suena por la sala y la llamada (que trae su traducción) se calla.
+            r.setMuted(team != nil && g.teamActive)
+        }
         if Date().timeIntervalSince(max(feeder.lastSpeech, startDate)) > LiveTranslator.idleLimit {
             autoStop("Pasaron 10 minutos sin que nadie hablara, así que detuve la traducción.")
         }
