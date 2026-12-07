@@ -137,6 +137,42 @@ enum FilterTests {
             check(g.audio(audio) == nil, "solo sala: lo del compañero no")
         }
 
+        // Voz original por la sala -----------------------------------------------------------------------------------
+        do {
+            final class R { var t = 100.0 }
+            let r = R()
+            let comp = Compuerta(clock: { r.t })
+            let silencio = [Float](repeating: 0, count: 640), voz = [Float](repeating: 0.2, count: 640)
+            var vacio = true
+            for _ in 0..<5 { vacio = vacio && comp.pasar(silencio).isEmpty; r.t += 0.04 }
+            check(vacio, "compuerta: el silencio no se manda")
+            check(comp.pasar(voz).count == 1 + Compuerta.previo, "compuerta: la voz arranca con un poco de antes")
+            r.t += 0.3
+            check(comp.pasar(silencio).count == 1, "compuerta: sigue un rato después de la voz")
+            r.t += 1
+            check(comp.pasar(silencio).isEmpty, "compuerta: y después calla")
+
+            let x = (0..<2400).map { Float(sin(2 * Double.pi * 300 * Double($0) / kTR)) }
+            let y = a24k(a16k(x))
+            check(a16k(x).count == 1600, "remuestreo: 2400 a 24 kHz son 1600 a 16 kHz")
+            let err = (50..<(y.count - 50)).map { abs(y[$0] - x[$0]) }.max() ?? 1
+            check(err < 0.05, "remuestreo: ida y vuelta casi igual (error \(err))")
+
+            let c = Compas(clock: { r.t })
+            check(!c.hablando(), "voz por la sala: sin nada, nadie habla")
+            var d = Data()
+            for _ in 0..<640 { var v = Int16(0.25 * 32767).littleEndian; withUnsafeBytes(of: &v) { d.append(contentsOf: $0) } }
+            for _ in 0..<10 { c.vozOriginal(2, d) }
+            check(c.oyendoVoz() && c.hablando(), "voz por la sala: la voz de un compañero cuenta como que habla")
+            var out = [Float](repeating: 0, count: 2400)
+            out.withUnsafeMutableBufferPointer { c.leerVoz($0.baseAddress!, 2400) }
+            check((out.max() ?? 0) > 0.2, "voz por la sala: su voz suena (pico \(out.max() ?? 0))")
+            let g = EchoGuard(clock: { r.t }, compas: c, sameLanguage: true)
+            check(g.teamActive && g.audio(audio) == nil, "voz por la sala: mientras llega su voz, la llamada se calla y no se traduce")
+            r.t += 2
+            check(!c.oyendoVoz() && !c.hablando() && !g.teamActive, "voz por la sala: al rato de callar, vuelve todo a la normalidad")
+        }
+
         // Nivelador de salida ----------------------------------------------------------------------------------------
         do {
             let agc = Agc(target: 0.5, maxGain: 6, release: 1)
@@ -176,17 +212,24 @@ enum RoomTest {
         if idle > 0 { print("\(t()) espero \(Int(idle)) s sin mandar nada (prueba de que la conexión sobrevive)"); sleep(idle) }
         var ok = true
         if mode == "emitir" {
-            print("\(t()) emito: voz on y «\(frase.trimmingCharacters(in: .whitespaces))»")
+            print("\(t()) emito: voz on, 3 s de voz original y «\(frase.trimmingCharacters(in: .whitespaces))»")
             s.dije(frase)
             let until = Date().addingTimeInterval(5)
-            while Date() < until { s.emitiendo(true); sleep(0.05) }
+            var k = 0
+            while Date() < until {
+                s.emitiendo(true)
+                if k < 60 { s.miVoz((0..<1200).map { Float(0.3 * sin(2 * Double.pi * 220 * Double(k * 1200 + $0) / kTR)) }) }
+                k += 1
+                sleep(0.05)
+            }
             s.emitiendo(false)
             print("\(t()) callé (voz off)")
             sleep(4)
         } else {
             let g = EchoGuard(compas: s.compas, sameLanguage: false)
             let audio = [Float](repeating: 0.1, count: 2400)
-            var sawVoice = false, blockedWhileVoice = 0, ticks = 0
+            var sawVoice = false, blockedWhileVoice = 0, ticks = 0, voiceTicks = 0
+            var peak: Float = 0
             var words = Set<String>()
             let end = Date().addingTimeInterval(seconds)
             while Date() < end {
@@ -199,10 +242,15 @@ enum RoomTest {
                     break
                 }
                 words.formUnion(s.compas.palabras())
+                if s.compas.oyendoVoz() { voiceTicks += 1 }
+                var buf = [Float](repeating: 0, count: 2400)
+                buf.withUnsafeMutableBufferPointer { s.compas.leerVoz($0.baseAddress!, 2400) }
+                peak = max(peak, buf.map(abs).max() ?? 0)
                 sleep(0.1)
             }
             print("\(t()) palabras recibidas: \(words.sorted())")
             print("\(t()) mientras emitía: \(blockedWhileVoice) de \(ticks) trozos de voz no se tradujeron de vuelta (filtro de sala)")
+            print("\(t()) voz original del compañero: llegó en \(voiceTicks) de \(ticks) lecturas, pico \(String(format: "%.2f", peak))")
             // Ya calló: lo que siga llegando por la llamada con esas palabras tampoco se traduce (camino por el texto).
             sleep(1.5)
             let gText = EchoGuard(compas: s.compas, sameLanguage: false)
@@ -212,7 +260,7 @@ enum RoomTest {
             gOther.source("Honestly the budget numbers look wrong again. ")
             let otherPasses = gOther.audio(audio) != nil
             print("\(t()) ya callado, misma frase por la llamada: \(byText ? "no se traduce" : "SE TRADUCE") ; otra frase: \(otherPasses ? "sí se traduce" : "NO SE TRADUCE")")
-            ok = sawVoice && blockedWhileVoice == ticks && ticks > 0 && byText && otherPasses
+            ok = sawVoice && blockedWhileVoice == ticks && ticks > 0 && byText && otherPasses && voiceTicks > 10 && peak > 0.2
                 && words.isSuperset(of: ["should", "move", "launch", "next", "quarter"])
         }
         s.close()

@@ -162,8 +162,11 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
     private(set) var startDate = Date()
     private(set) var deviceName = ""
     var onAutoStop: ((String) -> Void)?
+    /// Tu voz tal cual va a los compañeros de la sala, que la escuchan en vez de tu traducción.
+    private var toRoom = false
 
     func start(language: String) async throws {
+        toRoom = Config.voiceToRoom
         guard let mic = AudioDevices.virtualMic else {
             throw EscribaError.other("Falta instalar el micrófono virtual (BlackHole).")
         }
@@ -256,6 +259,7 @@ final class VoiceTranslator: NSObject, AVCaptureAudioDataOutputSampleBufferDeleg
 
     private func ingest(_ s: [Float]) {
         ownVoice.write(s)                  // tu voz original de fondo va tal cual
+        if toRoom, let sala = Sala.actual { sala.miVoz(s) }
         feeder.ingest(micAgc.apply(s))
     }
 
