@@ -72,13 +72,16 @@ actor TranscriptionQueue {
         while inFlight > 0 || !waiting.isEmpty { try? await Task.sleep(nanoseconds: 300_000_000) }
     }
 
-    /// Último intento con lo que falló (por ejemplo, si se cortó internet).
-    func retryFailed() async {
-        let f = failed
-        failed = []
+    /// Último intento con lo que falló (por ejemplo, si se cortó internet). Con `cut`, solo lo que queda en la reunión:
+    /// lo que cae en el silencio que se quita no se reintenta ni cuenta como pendiente.
+    func retryFailed(before cut: Double? = nil) async {
+        let f = failed.filter { cut == nil || $0.start < cut! }
+        failed.removeAll { cut == nil || $0.start < cut! }
         for s in f { enqueue(s) }
         await drain()
     }
+
+    func failedCount(before cut: Double?) -> Int { failed.filter { cut == nil || $0.start < cut! }.count }
 }
 
 /// Una reunión: dos pistas, su transcripción y el documento final.
@@ -88,6 +91,8 @@ final class MeetingSession {
     let startDate: Date
     let queue = DispatchQueue(label: "escriba.audio")
     let transcriber: TranscriptionQueue
+    /// Hasta dónde se oyó hablar: sirve para notar que la reunión terminó y la grabación sigue.
+    let voice = VoiceLog()
     var mic: TrackProcessor!
     var sys: TrackProcessor!
 
@@ -95,15 +100,27 @@ final class MeetingSession {
         self.startDate = startDate
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
-        id = f.string(from: startDate)
+        // Dos grabaciones en el mismo segundo no comparten carpeta (una podría pisar o borrar la otra).
+        let base = f.string(from: startDate)
+        var candidate = base
+        var n = 2
+        while FileManager.default.fileExists(atPath: Config.sessionsDir.appendingPathComponent(candidate).path) {
+            candidate = "\(base)-\(n)"
+            n += 1
+        }
+        id = candidate
         dir = Config.sessionsDir.appendingPathComponent(id, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let meta = ["inicio": ISO8601DateFormatter().string(from: startDate)]
         try? JSONSerialization.data(withJSONObject: meta).write(to: dir.appendingPathComponent("meta.json"))
         transcriber = TranscriptionQueue(logURL: dir.appendingPathComponent("transcripcion.jsonl"))
         let t = transcriber
-        mic = TrackProcessor(track: "mic", dir: dir, archive: archive, firstChannelOnly: true) { s in Task { await t.enqueue(s) } }
-        sys = TrackProcessor(track: "sys", dir: dir, archive: archive, firstChannelOnly: false) { s in Task { await t.enqueue(s) } }
+        // Solo para pruebas: que el sonido real del Mac no cuente como voz, para probar el aviso de silencio sin depender del ambiente.
+        let v: VoiceLog? = ProcessInfo.processInfo.environment["ESCRIBA_AUTOTEST_SIN_VOZ"] == nil ? voice : nil
+        mic = TrackProcessor(track: "mic", dir: dir, archive: archive, firstChannelOnly: true) { s in v?.heard(s); Task { await t.enqueue(s) } }
+        sys = TrackProcessor(track: "sys", dir: dir, archive: archive, firstChannelOnly: false) { s in v?.heard(s); Task { await t.enqueue(s) } }
+        mic.onOpenVoice = { start in v?.setOpen("mic", since: start) }
+        sys.onOpenVoice = { start in v?.setOpen("sys", since: start) }
     }
 
     // MARK: Resultado
@@ -157,12 +174,20 @@ final class MeetingSession {
     static func lines(_ utts: [Utterance]) -> [Line] { merge(rawLines(utts)) }
 
     /// Cierra todo y deja el documento y el audio en la carpeta de salida. Devuelve el .docx.
-    func finalize(audioSources: [URL], outputDir: URL? = nil, progress: ((String) -> Void)? = nil) async throws -> URL {
+    /// `trimAt`: segundo grabado donde termina la reunión. Lo que viene después (el silencio de una grabación
+    /// que quedó andando) no entra al audio ni al documento.
+    func finalize(audioSources: [URL], outputDir: URL? = nil, trimAt: Double? = nil,
+                  progress: ((String) -> Void)? = nil) async throws -> URL {
         progress?("Terminando de transcribir…")
         await transcriber.drain()
-        if await !transcriber.failed.isEmpty { await transcriber.retryFailed() }
-        let failedCount = await transcriber.failed.count
-        let utts = MeetingSession.dedupe(await transcriber.results)
+        if await transcriber.failedCount(before: trimAt) > 0 { await transcriber.retryFailed(before: trimAt) }
+        // Si solo falló algo del silencio que se quita, la sesión se borra igual (no queda nada pendiente que recuperar).
+        let failedCount = await transcriber.failedCount(before: trimAt)
+        let all = MeetingSession.dedupe(await transcriber.results)
+        let (utts, audioLimit) = Recorte.aplicar(all, cut: trimAt)
+        if let audioLimit {
+            log("Grabación recortada en \(MeetingSession.clock(audioLimit)) (de \(MeetingSession.clock(Double(max(mic.position, sys.position)) / kSR))): sale el silencio del final y \(all.count - utts.count) frase(s) sueltas")
+        }
         var ls = MeetingSession.rawLines(utts)
         let canUseAI = Config.apiKey != nil   // resumen, nombres y cliente necesitan la clave de OpenAI
         if canUseAI, ls.contains(where: { $0.who == Config.othersLabel }) {
@@ -175,7 +200,8 @@ final class MeetingSession {
             } catch { log("No pude identificar participantes: \(error.localizedDescription)") }
         }
         ls = MeetingSession.merge(ls)
-        let duration = max(Double(max(mic.position, sys.position)) / kSR, ls.last?.end ?? 0)
+        var duration = max(Double(max(mic.position, sys.position)) / kSR, ls.map(\.end).max() ?? 0)
+        if let audioLimit { duration = min(duration, audioLimit) }
         let durText = MeetingSession.durationText(duration)
         let transcript = ls.map { "[\(MeetingSession.clock($0.start))] \($0.who): \($0.text)" }.joined(separator: "\n")
 
@@ -217,7 +243,7 @@ final class MeetingSession {
         progress?("Guardando el audio…")
         let sources = audioSources.filter { FileManager.default.fileExists(atPath: $0.path) }
         if !sources.isEmpty {
-            do { try mixToM4A(sources, to: audioURL) } catch { log("No pude mezclar el audio: \(error)") }
+            do { try mixToM4A(sources, to: audioURL, maxSeconds: audioLimit) } catch { log("No pude mezclar el audio: \(error)") }
         }
 
         progress?("Escribiendo el documento…")
@@ -307,6 +333,8 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var activity: NSObjectProtocol?
     private let screenQueue = DispatchQueue(label: "escriba.screen")
     var onError: ((String) -> Void)?
+    /// Se cortó el audio del Mac (los demás de la llamada): desde ahí solo se graba tu micrófono.
+    var onSystemAudioLost: (() -> Void)?
     /// El micrófono del sistema es el virtual de Intérprete: tu voz se lee directo de tu micrófono real.
     private var externalMic = false
     private var realMic: RealMic?
@@ -314,8 +342,53 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var launchObserver: NSObjectProtocol?
     private var running = false
     static let interpreterBundleID = "com.gopoint.interprete"
+    /// Pausas de esta grabación. Lo capturado en pausa se descarta en `deliver`.
+    let pauses = PauseClock()
 
     init(session: MeetingSession) { self.session = session }
+
+    var isPaused: Bool { pauses.isPaused }
+
+    /// Segundos grabados hasta ahora, sin contar las pausas.
+    var recorded: Double {
+        guard hostStart > 0 else { return 0 }
+        let t = LiveCapture.hostNow() - hostStart
+        return max(0, t - pauses.pausedTotal(at: t))
+    }
+
+    /// Cuánto lleva la pausa en curso (0 si no está en pausa).
+    var pausedFor: Double {
+        guard hostStart > 0 else { return 0 }
+        return pauses.openFor(at: LiveCapture.hostNow() - hostStart) ?? 0
+    }
+
+    func pause() {
+        guard hostStart > 0, !pauses.isPaused else { return }
+        pauses.pause(at: LiveCapture.hostNow() - hostStart)
+        log("Grabación en pausa en \(MeetingSession.clock(recorded))")
+    }
+
+    func resume() {
+        guard pauses.isPaused else { return }
+        pauses.resume(at: LiveCapture.hostNow() - hostStart)
+        log("Grabación reanudada en \(MeetingSession.clock(recorded))")
+    }
+
+    /// Entrega un buffer a una pista. Lo capturado durante una pausa se descarta y lo de después se corre
+    /// hacia atrás para cerrar el hueco; la frase que quedó abierta al pausar se cierra antes de seguir.
+    /// Primero se corrige el reloj de la pista (si su primer buffer venía con más de 2 s de diferencia con el reloj
+    /// del equipo), para que la pausa se decida con la misma hora en las dos pistas.
+    /// Corre en `session.queue`, como todo lo que toca las pistas.
+    static func deliver(_ buf: AVAudioPCMBuffer, at t: Double, wall: Double, to track: TrackProcessor, pauses: PauseClock) {
+        if track.clockOffset == nil { track.clockOffset = abs(t - wall) > 2 ? wall - t : 0 }
+        let tc = t + (track.clockOffset ?? 0)
+        guard let m = pauses.map(tc) else { return }
+        if m.pauses != track.pausesSeen {
+            track.cut()
+            track.pausesSeen = m.pauses
+        }
+        track.ingest(buf, at: m.time, wallNow: wall - pauses.pausedTotal(at: wall))
+    }
 
     /// El último micrófono real que tuvo el sistema: es el que hay que seguir grabando si Intérprete lo cambia.
     private static var lastRealMicUID: String?
@@ -357,9 +430,10 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func feedMic(_ buf: AVAudioPCMBuffer, hostTime: Double) {
         guard externalMic, hostStart > 0 else { return }
         let s = session
+        let p = pauses
         let t = hostTime - hostStart
         let wall = LiveCapture.hostNow() - hostStart
-        s.queue.async { s.mic.ingest(buf, at: t, wallNow: wall) }
+        s.queue.async { LiveCapture.deliver(buf, at: t, wall: wall, to: s.mic, pauses: p) }
     }
 
     static func hostNow() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
@@ -409,12 +483,13 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let input = engine.inputNode
         let fmt = input.outputFormat(forBus: 0)
         let s = session
+        let p = pauses
         let start = hostStart
         input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buf, when in
             let t = (when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : LiveCapture.hostNow()) - start
             let wall = LiveCapture.hostNow() - start
             guard let c = deepCopy(buf) else { return }
-            s.queue.async { s.mic.ingest(c, at: t, wallNow: wall) }
+            s.queue.async { LiveCapture.deliver(c, at: t, wall: wall, to: s.mic, pauses: p) }
         }
     }
 
@@ -492,12 +567,13 @@ final class LiveCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sb.isValid, let pcm = sb.toPCMBuffer() else { return }
         let t = sb.presentationTimeStamp.seconds - hostStart
-        session.sys.ingest(pcm, at: t, wallNow: LiveCapture.hostNow() - hostStart)
+        LiveCapture.deliver(pcm, at: t, wall: LiveCapture.hostNow() - hostStart, to: session.sys, pauses: pauses)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         log("La captura del sistema se detuvo: \(error)")
-        onError?("Se cortó la captura del audio de la reunión: \(error.localizedDescription)")
+        onError?("Se cortó el audio de los demás (\(error.localizedDescription)). Sigo grabando solo tu micrófono y ya no me detengo sola.")
+        onSystemAudioLost?()
     }
 
     func stop() async {
