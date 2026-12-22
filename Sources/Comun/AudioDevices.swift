@@ -149,6 +149,12 @@ enum AudioDevices {
 extension AudioDevices {
     /// Qué apps tienen un micrófono abierto y cuál (macOS 14.2 o más nuevo). Sirve para saber si la llamada usa el virtual.
     static func inputUsers() -> [String] {
+        inputProcesses().map { "\($0.app) → \($0.devices.joined(separator: ", "))" }.sorted()
+    }
+
+    /// Cada proceso con un micrófono abierto: su app y los dispositivos de entrada que usa (macOS 14.2 o más nuevo;
+    /// antes devuelve una lista vacía). Un proceso sin dispositivos es, por ejemplo, la captura de pantalla de macOS.
+    static func inputProcesses() -> [(app: String, devices: [String])] {
         guard #available(macOS 14.2, *) else { return [] }
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
@@ -156,7 +162,7 @@ extension AudioDevices {
         var procs = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &procs) == noErr else { return [] }
         let names = Dictionary(uniqueKeysWithValues: inputs.map { ($0.id, $0.name) })
-        var out: [String] = []
+        var out: [(app: String, devices: [String])] = []
         for p in procs {
             var running: UInt32 = 0
             var s = UInt32(MemoryLayout<UInt32>.size)
@@ -174,9 +180,9 @@ extension AudioDevices {
                 devs = [AudioObjectID](repeating: 0, count: Int(ds) / MemoryLayout<AudioObjectID>.size)
                 AudioObjectGetPropertyData(p, &da, 0, nil, &ds, &devs)
             }
-            out.append("\(app) → \(devs.map { names[$0] ?? "dispositivo \($0)" }.joined(separator: ", "))")
+            out.append((app, devs.map { names[$0] ?? "dispositivo \($0)" }))
         }
-        return out.sorted()
+        return out
     }
 }
 

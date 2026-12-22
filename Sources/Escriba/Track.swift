@@ -6,6 +6,7 @@ struct Segment {
     let start: Double   // segundos desde el inicio de la reunión
     let end: Double
     let url: URL
+    var voiced: Double = 0   // segundos con voz dentro de la frase
 }
 
 /// Una pista (micrófono o audio del sistema): la guarda completa en disco
@@ -31,6 +32,15 @@ final class TrackProcessor {
     private var preroll: [Float] = []
     private let prerollLen = Int(kSR * 0.3)
     private var count = 0
+    /// Cuántas pausas de la grabación habían pasado cuando llegó lo último (lo lleva LiveCapture).
+    var pausesSeen = 0
+    /// Corrección del reloj de esta pista respecto del reloj del equipo, fijada con el primer buffer (la lleva LiveCapture,
+    /// que la aplica antes de decidir si algo cayó en una pausa).
+    var clockOffset: Double?
+    /// Avisa (con su inicio) cuando la frase en curso ya lleva un segundo de voz, antes de cerrarse.
+    /// Así no se detiene la grabación justo mientras alguien vuelve a hablar.
+    var onOpenVoice: ((Double) -> Void)?
+    private var openReported = false
 
     init(track: String, dir: URL, archive: Bool, firstChannelOnly: Bool, onSegment: @escaping (Segment) -> Void) {
         self.track = track
@@ -92,6 +102,10 @@ final class TrackProcessor {
         if inSeg {
             seg.append(contentsOf: f)
             if speech { lastSpeech = end; speechFrames += 1 }
+            if !openReported, Double(speechFrames * frameLen) / kSR >= 1.0 {
+                openReported = true
+                onOpenVoice?(Double(segStart) / kSR)
+            }
             let segLen = Double(seg.count) / kSR
             let silence = Double(end - lastSpeech) / kSR
             if (silence >= 0.8 && segLen >= 1.5) || (segLen >= 25 && silence >= 0.25) || segLen >= 55 {
@@ -111,7 +125,7 @@ final class TrackProcessor {
     }
 
     private func closeSegment() {
-        defer { inSeg = false; seg.removeAll(); speechFrames = 0 }
+        defer { inSeg = false; seg.removeAll(); speechFrames = 0; openReported = false }
         guard speechFrames >= 8 else { return }   // menos de 0,24 s de voz: ruido
         let keep = min(seg.count, Int(lastSpeech - segStart) + Int(kSR * 0.3))
         let samples = Array(seg.prefix(keep))
@@ -119,10 +133,19 @@ final class TrackProcessor {
         let url = dir.appendingPathComponent("segmentos/\(track)_\(String(format: "%08d", Int(start * 1000))).wav")
         do {
             try writeWAV(samples, to: url)
-            onSegment(Segment(track: track, start: start, end: start + Double(samples.count) / kSR, url: url))
+            onSegment(Segment(track: track, start: start, end: start + Double(samples.count) / kSR, url: url,
+                              voiced: Double(speechFrames * frameLen) / kSR))
         } catch {
             log("No pude guardar el segmento \(url.lastPathComponent): \(error)")
         }
+    }
+
+    /// Cierra la frase en curso sin cerrar el archivo. Se usa al reanudar después de una pausa,
+    /// para que lo dicho antes de pausar no quede pegado con lo que viene.
+    func cut() {
+        if inSeg { closeSegment() }
+        preroll.removeAll(keepingCapacity: true)
+        frame.removeAll(keepingCapacity: true)
     }
 
     func flush() {

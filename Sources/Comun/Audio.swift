@@ -129,18 +129,20 @@ final class MonoReader {
     }
 }
 
-/// Mezcla varias pistas en un .m4a mono liviano (32 kbps).
-func mixToM4A(_ sources: [URL], to url: URL) throws {
+/// Mezcla varias pistas en un .m4a mono liviano (32 kbps). `maxSeconds` corta la mezcla ahí.
+func mixToM4A(_ sources: [URL], to url: URL, maxSeconds: Double? = nil) throws {
     let readers = sources.compactMap { try? MonoReader(url: $0) }
     guard !readers.isEmpty else { throw EscribaError.other("No hay audio para mezclar") }
     let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: kSR,
                                    AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32000]
     let out = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
     let chunk = Int(kSR) * 5
-    while true {
-        let parts = readers.map { $0.read(chunk) }
+    var left = maxSeconds.map { max(0, Int($0 * kSR)) } ?? Int.max
+    while left > 0 {
+        let parts = readers.map { $0.read(min(chunk, left)) }
         let n = parts.map(\.count).max() ?? 0
         if n == 0 { break }
+        left -= n
         var mix = [Float](repeating: 0, count: n)
         for p in parts { for i in 0..<p.count { mix[i] += p[i] } }
         for i in 0..<n { mix[i] = max(-1, min(1, mix[i])) }

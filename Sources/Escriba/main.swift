@@ -105,6 +105,53 @@ enum CLI {
                 print("Traducido: \(out)")
                 print(String(format: "Transcribir %.1f s, traducir %.1f s", t1.timeIntervalSince(t0), Date().timeIntervalSince(t1)))
             }
+        case "--captura-zona":
+            // --captura-zona <x> <y> <ancho> <alto> <png>: lo que vería alguien a quien le compartes la pantalla, en esa
+            // zona (coordenadas de pantalla con el origen arriba a la izquierda, como las da la lista de ventanas).
+            // Sirve para comprobar si el aviso flotante sale o no al compartir pantalla. Abrir con `open -n` para usar los permisos de Escriba.
+            guard args.count > 6, let x = Double(args[2]), let y = Double(args[3]), let w = Double(args[4]), let h = Double(args[5]) else {
+                print("uso: --captura-zona <x> <y> <ancho> <alto> <png>"); return 1
+            }
+            guard #available(macOS 14.0, *) else { print("Necesita macOS 14"); return 1 }
+            let out = URL(fileURLWithPath: args[6])
+            return wait {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let zona = CGRect(x: x, y: y, width: w, height: h)
+                guard let d = content.displays.first(where: { $0.frame.intersects(zona) }) ?? content.displays.first else {
+                    throw EscribaError.other("No encontré pantalla")
+                }
+                let cfg = SCStreamConfiguration()
+                cfg.sourceRect = zona.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
+                cfg.width = Int(w * 2)
+                cfg.height = Int(h * 2)
+                cfg.showsCursor = false
+                let img = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: cfg)
+                guard let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) else { throw EscribaError.other("Sin PNG") }
+                try png.write(to: out)
+                print("Guardada en \(out.path)")
+            }
+        case "--apps-microfono":
+            // Qué apps tienen un micrófono abierto ahora y si contarían como llamada (para el aviso de silencio y «Detener sola»).
+            let procs = AudioDevices.inputProcesses()
+            if procs.isEmpty { print("Ninguna app tiene el micrófono abierto (o macOS anterior a 14.2)") }
+            for p in procs {
+                let si = CallSignal.counts(p.app, devices: p.devices.count)
+                print("\(si ? "LLAMADA" : "no cuenta") \(p.app) → \(p.devices.isEmpty ? "(sin dispositivo)" : p.devices.joined(separator: ", "))")
+            }
+            return 0
+        case "--probar-pausa":
+            return Pruebas.pausa()
+        case "--probar-silencio":
+            return Pruebas.silencio()
+        case "--probar-aviso":
+            // --probar-aviso [carpeta]: imágenes de cada estado del aviso flotante y de la barra de menú
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            let dir = URL(fileURLWithPath: args.count > 2 ? args[2] : "aviso-muestras", isDirectory: true)
+            do {
+                for u in try RecordingPanel.renderSamples(to: dir) { print(u.path) }
+                return 0
+            } catch { print("Error: \(error.localizedDescription)"); return 1 }
         case "--descargar-modelo":
             let d = ModelDownloader()
             var last = -1
@@ -114,7 +161,7 @@ enum CLI {
             RunLoop.main.run()
             return 0
         default:
-            print("Comandos: --set-key, --check, --transcribe <audio>, --process <mic|-> <sys|-> [carpeta]")
+            print("Comandos: --set-key, --check, --transcribe <audio>, --process <mic|-> <sys|-> [carpeta], --probar-pausa, --probar-silencio, --probar-aviso [carpeta]")
             return 1
         }
     }

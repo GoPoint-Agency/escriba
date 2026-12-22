@@ -83,6 +83,20 @@ enum Config {
     /// Si la red tropieza y la traducción se atrasa, acelerar un poco la voz hasta ponerse al día.
     static var catchUp: Bool { settings["voz_alcanza"] as? Bool ?? true }
     static var clients: [String] { settings["clientes"] as? [String] ?? [] }
+    /// Aviso flotante mientras se graba una reunión, con pausa y detener.
+    static var showRecordingPanel: Bool { settings["aviso_flotante"] as? Bool ?? true }
+    /// Dónde dejaste el aviso flotante la última vez ("x,y"). Sin valor: arriba al centro.
+    static var recordingPanelOrigin: (x: Double, y: Double)? {
+        guard let s = settings["aviso_posicion"] as? String else { return nil }
+        let p = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        return p.count == 2 ? (p[0], p[1]) : nil
+    }
+    /// Minutos sin oír a los demás (o a nadie, en una reunión presencial) para preguntar si la reunión terminó. 0: nunca.
+    static var silenceAskMinutes: Double { max(0, settings["aviso_silencio_min"] as? Double ?? 10) }
+    /// Minutos sin que hable nadie, con el aviso sin responder, para detener sola la grabación de una llamada.
+    static var silenceStopMinutes: Double { max(0, settings["detener_silencio_min"] as? Double ?? 20) }
+    /// Detener sola la grabación cuando la llamada terminó y nadie responde el aviso.
+    static var autoStop: Bool { settings["detener_sola"] as? Bool ?? true }
     static var stripOpeningMarks: Bool { settings["quitar_signos_apertura"] as? Bool ?? true }
 
     /// Ajustes de la otra app de la familia (Escriba o Interprete), solo para leer.
